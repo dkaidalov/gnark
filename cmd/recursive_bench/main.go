@@ -228,6 +228,38 @@ func main() {
 	printMemStats("final")
 	fmt.Println("=====================================")
 
+	// ----------------------------------------------------------------
+	// Step 8: TAMPER TEST — corrupt the inner witness and try to prove
+	// ----------------------------------------------------------------
+	fmt.Println("\n[Step 8] TAMPER TEST: corrupting inner public witness, attempting to prove again...")
+	fmt.Println("  (If the recursive verifier is real, the prover MUST fail)")
+	fmt.Println("  Original inner public input N=15, tampering to N=99...")
+
+	// Corrupt the public witness: inner circuit proved P*Q=15, but we claim N=99
+	tamperedInnerWitness := circuitWitness
+	tamperedInnerWitness.Public[0] = emulated.ValueOf[sw_bn254.ScalarField](99)
+
+	tamperedAssignment := &OuterCircuit[sw_bn254.ScalarField, sw_bn254.G1Affine, sw_bn254.G2Affine, sw_bn254.GTEl]{
+		InnerWitness: tamperedInnerWitness,
+		Proof:        circuitProof,
+		VerifyingKey: circuitVk,
+	}
+	tamperedWitness, err := frontend.NewWitness(tamperedAssignment, ecc.BN254.ScalarField())
+	if err != nil {
+		fmt.Printf("  ✅ Witness creation failed (expected): %s\n", err)
+		fmt.Println("  TAMPER TEST PASSED — recursion is real!")
+		os.Exit(0)
+	}
+
+	_, err = groth16.Prove(ccs, pk, tamperedWitness)
+	if err != nil {
+		fmt.Printf("  ✅ Prover rejected tampered proof: %s\n", err)
+		fmt.Println("  TAMPER TEST PASSED — recursion is real!")
+	} else {
+		fmt.Println("  ❌ TAMPER TEST FAILED — prover accepted a corrupted inner proof!")
+		os.Exit(1)
+	}
+
 	_ = innerCcs
 	_ = pk
 	os.Exit(0)
