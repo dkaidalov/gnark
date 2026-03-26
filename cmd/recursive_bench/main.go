@@ -1,3 +1,19 @@
+// Recursive Groth16 Benchmark: BN254-in-BN254
+//
+// Benchmarks recursive proof verification where an inner Groth16/BN254 proof
+// is verified inside an outer Groth16/BN254 circuit using emulated (non-native)
+// field arithmetic and in-circuit pairing checks.
+//
+// Steps:
+//  1. Generate an inner Groth16/BN254 proof for a trivial circuit (P*Q=N)
+//  2. Compile an outer circuit that verifies the BN254 proof (emulated pairing over BN254)
+//  3. Run Groth16 Setup + Prove for the outer circuit (CPU)
+//  4. Verify the outer proof
+//  5. Tamper test: corrupt the inner public witness and confirm the prover rejects it
+//
+// Usage:
+//
+//	go run ./cmd/recursive_bench/
 package main
 
 import (
