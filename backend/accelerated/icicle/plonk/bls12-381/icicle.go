@@ -216,31 +216,85 @@ func Prove(spr *cs.SparseR1CS, pk *ProvingKey, fullWitness witness.Witness, cfg 
 	}
 
 	// solve constraints
-	g.Go(s.solveConstraints)
+	g.Go(func() error {
+		log.Debug().Msg("[ICICLE-DBG] solveConstraints START")
+		t := time.Now()
+		err := s.solveConstraints()
+		log.Debug().Dur("took", time.Since(t)).Msg("[ICICLE-DBG] solveConstraints DONE")
+		return err
+	})
 
 	// complete qk
-	g.Go(s.completeQk)
+	g.Go(func() error {
+		log.Debug().Msg("[ICICLE-DBG] completeQk START")
+		t := time.Now()
+		err := s.completeQk()
+		log.Debug().Dur("took", time.Since(t)).Msg("[ICICLE-DBG] completeQk DONE")
+		return err
+	})
 
 	// init blinding polynomials
-	g.Go(s.initBlindingPolynomials)
+	g.Go(func() error {
+		log.Debug().Msg("[ICICLE-DBG] initBlindingPolynomials START")
+		t := time.Now()
+		err := s.initBlindingPolynomials()
+		log.Debug().Dur("took", time.Since(t)).Msg("[ICICLE-DBG] initBlindingPolynomials DONE")
+		return err
+	})
 
 	// derive gamma, beta (copy constraint)
-	g.Go(s.deriveGammaAndBeta)
+	g.Go(func() error {
+		log.Debug().Msg("[ICICLE-DBG] deriveGammaAndBeta START")
+		t := time.Now()
+		err := s.deriveGammaAndBeta()
+		log.Debug().Dur("took", time.Since(t)).Msg("[ICICLE-DBG] deriveGammaAndBeta DONE")
+		return err
+	})
 
 	// compute accumulating ratio for the copy constraint
-	g.Go(s.buildRatioCopyConstraint)
+	g.Go(func() error {
+		log.Debug().Msg("[ICICLE-DBG] buildRatioCopyConstraint START")
+		t := time.Now()
+		err := s.buildRatioCopyConstraint()
+		log.Debug().Dur("took", time.Since(t)).Msg("[ICICLE-DBG] buildRatioCopyConstraint DONE")
+		return err
+	})
 
 	// compute h
-	g.Go(s.computeQuotient)
+	g.Go(func() error {
+		log.Debug().Msg("[ICICLE-DBG] computeQuotient START")
+		t := time.Now()
+		err := s.computeQuotient()
+		log.Debug().Dur("took", time.Since(t)).Msg("[ICICLE-DBG] computeQuotient DONE")
+		return err
+	})
 
 	// open Z (blinded) at wz (proof.ZShiftedOpening)
-	g.Go(s.openZ)
+	g.Go(func() error {
+		log.Debug().Msg("[ICICLE-DBG] openZ START")
+		t := time.Now()
+		err := s.openZ()
+		log.Debug().Dur("took", time.Since(t)).Msg("[ICICLE-DBG] openZ DONE")
+		return err
+	})
 
 	// linearized polynomial
-	g.Go(s.computeLinearizedPolynomial)
+	g.Go(func() error {
+		log.Debug().Msg("[ICICLE-DBG] computeLinearizedPolynomial START")
+		t := time.Now()
+		err := s.computeLinearizedPolynomial()
+		log.Debug().Dur("took", time.Since(t)).Msg("[ICICLE-DBG] computeLinearizedPolynomial DONE")
+		return err
+	})
 
 	// Batch opening
-	g.Go(s.batchOpening)
+	g.Go(func() error {
+		log.Debug().Msg("[ICICLE-DBG] batchOpening START")
+		t := time.Now()
+		err := s.batchOpening()
+		log.Debug().Dur("took", time.Since(t)).Msg("[ICICLE-DBG] batchOpening DONE")
+		return err
+	})
 
 	if err := g.Wait(); err != nil {
 		return nil, err
@@ -406,12 +460,14 @@ func (s *instance) solveConstraints() error {
 // -------------------------------------------------------------------------
 
 func (s *instance) commitToLRO() error {
+	fmt.Println("[ICICLE-DBG] commitToLRO: waiting for chbp...")
 	// wait for blinding polynomials to be initialized or context to be done
 	select {
 	case <-s.ctx.Done():
 		return errContextDone
 	case <-s.chbp:
 	}
+	fmt.Println("[ICICLE-DBG] commitToLRO: chbp received, starting MSMs...")
 
 	n := int(s.domain0.Cardinality)
 	nbPublic := len(s.spr.Public)
@@ -430,66 +486,49 @@ func (s *instance) commitToLRO() error {
 	var correctionPoint curve.G1Affine
 	correctionPoint.ScalarMultiplication(&s.pk.Kzg.G1[0], &s0BigInt)
 
-	g := new(errgroup.Group)
+	// L, R, O commitments — serialized to avoid GPU VRAM exhaustion
+	// (3 concurrent MSMs with n=2.7M BLS12-381 points would exceed 4GB VRAM)
+	type lroTask struct {
+		id     int
+		name   string
+		start  int
+		coeffs []fr.Element
+	}
 
-	// L: subtract s0, MSM on [0:offset], add correction + blinding, restore
-	g.Go(func() (err error) {
-		coeffs := s.x[id_L].Coefficients()
-		for i := 0; i < offset; i++ {
-			coeffs[i].Sub(&coeffs[i], &s0)
+	tasks := []lroTask{
+		{0, "L", 0, s.x[id_L].Coefficients()},
+		{1, "R", nbPublic, s.x[id_R].Coefficients()},
+		{2, "O", nbPublic, s.x[id_O].Coefficients()},
+	}
+
+	for _, task := range tasks {
+		fmt.Printf("[ICICLE-DBG] commitToLRO: committing %s (n=%d)...\n", task.name, offset-task.start)
+		for i := task.start; i < offset; i++ {
+			task.coeffs[i].Sub(&task.coeffs[i], &s0)
 		}
-		commit, err := gpuMSMAffine(coeffs[:offset], s.pk.KzgLagrange.G1[:offset], s.device, s.pk)
+		commit, err := gpuMSMAffine(task.coeffs[task.start:offset], s.pk.KzgLagrange.G1[task.start:offset], s.device, s.pk)
 		if err != nil {
-			return
+			return err
 		}
-		for i := 0; i < offset; i++ {
-			coeffs[i].Add(&coeffs[i], &s0)
+		for i := task.start; i < offset; i++ {
+			task.coeffs[i].Add(&task.coeffs[i], &s0)
 		}
 		commit.Add(&commit, &correctionPoint)
-		cb := commitBlindingFactor(n, s.bp[id_Bl], s.pk.Kzg)
-		s.proof.LRO[0].Add(&commit, &cb)
-		return
-	})
+		var bpIdx int
+		switch task.id {
+		case 0:
+			bpIdx = id_Bl
+		case 1:
+			bpIdx = id_Br
+		case 2:
+			bpIdx = id_Bo
+		}
+		cb := commitBlindingFactor(n, s.bp[bpIdx], s.pk.Kzg)
+		s.proof.LRO[task.id].Add(&commit, &cb)
+		fmt.Printf("[ICICLE-DBG] commitToLRO: %s committed\n", task.name)
+	}
 
-	// R: subtract s0, MSM on [nbPublic:offset], add correction + blinding, restore
-	g.Go(func() (err error) {
-		coeffs := s.x[id_R].Coefficients()
-		for i := nbPublic; i < offset; i++ {
-			coeffs[i].Sub(&coeffs[i], &s0)
-		}
-		commit, err := gpuMSMAffine(coeffs[nbPublic:offset], s.pk.KzgLagrange.G1[nbPublic:offset], s.device, s.pk)
-		if err != nil {
-			return
-		}
-		for i := nbPublic; i < offset; i++ {
-			coeffs[i].Add(&coeffs[i], &s0)
-		}
-		commit.Add(&commit, &correctionPoint)
-		cb := commitBlindingFactor(n, s.bp[id_Br], s.pk.Kzg)
-		s.proof.LRO[1].Add(&commit, &cb)
-		return
-	})
-
-	// O: same as R
-	g.Go(func() (err error) {
-		coeffs := s.x[id_O].Coefficients()
-		for i := nbPublic; i < offset; i++ {
-			coeffs[i].Sub(&coeffs[i], &s0)
-		}
-		commit, err := gpuMSMAffine(coeffs[nbPublic:offset], s.pk.KzgLagrange.G1[nbPublic:offset], s.device, s.pk)
-		if err != nil {
-			return
-		}
-		for i := nbPublic; i < offset; i++ {
-			coeffs[i].Add(&coeffs[i], &s0)
-		}
-		commit.Add(&commit, &correctionPoint)
-		cb := commitBlindingFactor(n, s.bp[id_Bo], s.pk.Kzg)
-		s.proof.LRO[2].Add(&commit, &cb)
-		return
-	})
-
-	return g.Wait()
+	return nil
 }
 
 // -------------------------------------------------------------------------
@@ -613,12 +652,14 @@ func (s *instance) commitToPolyAndBlinding(p, b *iop.Polynomial) (commit curve.G
 // -------------------------------------------------------------------------
 
 func (s *instance) buildRatioCopyConstraint() (err error) {
+	fmt.Println("[ICICLE-DBG] buildRatioCopyConstraint: waiting for chGammaBeta...")
 	// wait for gamma and beta to be derived (or ctx.Done())
 	select {
 	case <-s.ctx.Done():
 		return errContextDone
 	case <-s.chGammaBeta:
 	}
+	fmt.Println("[ICICLE-DBG] buildRatioCopyConstraint: got chGammaBeta, building ratio...")
 
 	s.x[id_Z], err = iop.BuildRatioCopyConstraint(
 		[]*iop.Polynomial{
@@ -637,7 +678,9 @@ func (s *instance) buildRatioCopyConstraint() (err error) {
 	}
 
 	// commit to the blinded version of z
+	fmt.Println("[ICICLE-DBG] buildRatioCopyConstraint: committing Z (GPU MSM)...")
 	s.proof.Z, err = s.commitToPolyAndBlinding(s.x[id_Z], s.bp[id_Bz])
+	fmt.Println("[ICICLE-DBG] buildRatioCopyConstraint: Z committed, closing chZ")
 
 	close(s.chZ)
 
@@ -666,22 +709,26 @@ func (s *instance) computeQuotient() (err error) {
 	lone[0].SetOne()
 
 	// wait for solver to be done
+	fmt.Println("[ICICLE-DBG] computeQuotient: waiting for chLRO...")
 	select {
 	case <-s.ctx.Done():
 		return errContextDone
 	case <-s.chLRO:
 	}
+	fmt.Println("[ICICLE-DBG] computeQuotient: got chLRO")
 
 	for i := 0; i < len(s.commitmentInfo); i++ {
 		s.x[id_Qci+2*i+1] = s.cCommitments[i]
 	}
 
 	// wait for Z to be committed or context done
+	fmt.Println("[ICICLE-DBG] computeQuotient: waiting for chZ...")
 	select {
 	case <-s.ctx.Done():
 		return errContextDone
 	case <-s.chZ:
 	}
+	fmt.Println("[ICICLE-DBG] computeQuotient: got chZ, deriving alpha...")
 
 	// derive alpha
 	if err = s.deriveAlpha(); err != nil {
@@ -696,11 +743,15 @@ func (s *instance) computeQuotient() (err error) {
 
 	s.x[id_ZS] = s.x[id_Z].ShallowClone().Shift(1)
 
+	fmt.Println("[ICICLE-DBG] computeQuotient: computing numerator (heavy CPU work)...")
+	tNum := time.Now()
 	numerator, err := s.computeNumerator()
 	if err != nil {
 		return err
 	}
+	fmt.Printf("[ICICLE-DBG] computeQuotient: numerator done in %v\n", time.Since(tNum))
 
+	fmt.Println("[ICICLE-DBG] computeQuotient: dividing by ZH...")
 	s.h, err = divideByZH(numerator, [2]*fft.Domain{s.domain0, s.domain1})
 	if err != nil {
 		return err
@@ -716,6 +767,7 @@ func (s *instance) computeQuotient() (err error) {
 	}
 
 	// wait for clean up tasks to be done
+	fmt.Println("[ICICLE-DBG] computeQuotient: waiting for chRestoreLRO...")
 	select {
 	case <-s.ctx.Done():
 		return errContextDone
@@ -732,24 +784,21 @@ func (s *instance) computeQuotient() (err error) {
 // -------------------------------------------------------------------------
 
 func (s *instance) commitToQuotient(h1, h2, h3 []fr.Element) error {
-	g := new(errgroup.Group)
-
-	g.Go(func() (err error) {
-		s.proof.H[0], err = gpuCommit(h1, s.pk.Kzg.G1, s.device, s.pk)
-		return
-	})
-
-	g.Go(func() (err error) {
-		s.proof.H[1], err = gpuCommit(h2, s.pk.Kzg.G1, s.device, s.pk)
-		return
-	})
-
-	g.Go(func() (err error) {
-		s.proof.H[2], err = gpuCommit(h3, s.pk.Kzg.G1, s.device, s.pk)
-		return
-	})
-
-	return g.Wait()
+	// Serialized to avoid GPU VRAM exhaustion on small GPUs
+	fmt.Println("[ICICLE-DBG] commitToQuotient: committing H[0]...")
+	var err error
+	s.proof.H[0], err = gpuCommit(h1, s.pk.Kzg.G1, s.device, s.pk)
+	if err != nil {
+		return err
+	}
+	fmt.Println("[ICICLE-DBG] commitToQuotient: committing H[1]...")
+	s.proof.H[1], err = gpuCommit(h2, s.pk.Kzg.G1, s.device, s.pk)
+	if err != nil {
+		return err
+	}
+	fmt.Println("[ICICLE-DBG] commitToQuotient: committing H[2]...")
+	s.proof.H[2], err = gpuCommit(h3, s.pk.Kzg.G1, s.device, s.pk)
+	return err
 }
 
 // -------------------------------------------------------------------------
@@ -1659,10 +1708,14 @@ func msmG1(scalars []fr.Element, bases []curve.G1Affine, device *icicle_runtime.
 		return curve.G1Jac{}, nil
 	}
 
+	fmt.Printf("[ICICLE-DBG] msmG1: n=%d, starting RunOnDevice...\n", len(scalars))
+	t := time.Now()
+
 	var result curve.G1Jac
 	msmDone := make(chan error, 1)
 
 	icicle_runtime.RunOnDevice(device, func(args ...any) {
+		fmt.Printf("[ICICLE-DBG] msmG1: inside RunOnDevice callback (n=%d)\n", len(scalars))
 		cfg := icicle_msm.GetDefaultMSMConfig()
 
 		scalarsHost := icicle_core.HostSliceFromElements(scalars)
@@ -1704,6 +1757,7 @@ func msmG1(scalars []fr.Element, bases []curve.G1Affine, device *icicle_runtime.
 	if err := <-msmDone; err != nil {
 		return curve.G1Jac{}, err
 	}
+	fmt.Printf("[ICICLE-DBG] msmG1: completed (n=%d) in %v\n", len(scalars), time.Since(t))
 	runtime.KeepAlive(scalars)
 	runtime.KeepAlive(bases)
 
