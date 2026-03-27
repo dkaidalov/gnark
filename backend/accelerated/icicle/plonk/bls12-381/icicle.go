@@ -486,62 +486,135 @@ func (s *instance) commitToLRO() error {
 	var correctionPoint curve.G1Affine
 	correctionPoint.ScalarMultiplication(&s.pk.Kzg.G1[0], &s0BigInt)
 
-	// L, R, O commitments via batched GPU MSM.
-	// L uses [0:offset], R and O use [nbPublic:offset].
-	// We batch R and O together (same bases slice) and do L separately
-	// since L has a different start index.
+	// L, R, O commitments — parallel GPU MSMs using the Groth16 pattern:
+	// One parent RunOnDevice establishes the device context, then nested
+	// RunOnDevice calls run concurrently with async streams inside it.
+	fmt.Println("[ICICLE-DBG] commitToLRO: parallel nested RunOnDevice MSMs for L, R, O...")
 
-	// --- L commitment (separate MSM, different start index) ---
-	fmt.Println("[ICICLE-DBG] commitToLRO: committing L...")
-	lCoeffs := s.x[id_L].Coefficients()
+	// Prepare coefficients: subtract s0 before MSM, restore after
+	coeffsL := s.x[id_L].Coefficients()
+	coeffsR := s.x[id_R].Coefficients()
+	coeffsO := s.x[id_O].Coefficients()
 	for i := 0; i < offset; i++ {
-		lCoeffs[i].Sub(&lCoeffs[i], &s0)
+		coeffsL[i].Sub(&coeffsL[i], &s0)
 	}
-	lCommit, err := gpuMSMAffine(lCoeffs[:offset], s.pk.KzgLagrange.G1[:offset], s.device, s.pk)
-	if err != nil {
-		return err
+	for i := nbPublic; i < offset; i++ {
+		coeffsR[i].Sub(&coeffsR[i], &s0)
+		coeffsO[i].Sub(&coeffsO[i], &s0)
 	}
+
+	var lroResults [3]curve.G1Jac
+	var lroErr error
+
+	parentDone := make(chan struct{})
+	icicle_runtime.RunOnDevice(s.device, func(args ...any) {
+		defer close(parentDone)
+
+		chL := make(chan error, 1)
+		chR := make(chan error, 1)
+		chO := make(chan error, 1)
+
+		// Nested RunOnDevice calls — concurrent, inheriting parent device context
+		icicle_runtime.RunOnDevice(s.device, func(args ...any) {
+			fmt.Println("[ICICLE-DBG] commitToLRO: L MSM starting...")
+			cfg := icicle_msm.GetDefaultMSMConfig()
+			cfg.AreBasesMontgomeryForm = true
+			cfg.AreScalarsMontgomeryForm = true
+			stream, _ := icicle_runtime.CreateStream()
+			cfg.StreamHandle = stream
+			cfg.IsAsync = true
+
+			scalarsHost := icicle_core.HostSliceFromElements(coeffsL[:offset])
+			basesHost := icicle_core.HostSliceFromElements(s.pk.KzgLagrange.G1[:offset])
+			res := make(icicle_core.HostSlice[icicle_bls12381.Projective], 1)
+			err := icicle_msm.Msm(scalarsHost, basesHost, &cfg, res)
+			icicle_runtime.SynchronizeStream(stream)
+			icicle_runtime.DestroyStream(stream)
+			if err != icicle_runtime.Success {
+				chL <- fmt.Errorf("L MSM: %s", err.AsString())
+				return
+			}
+			lroResults[0] = g1ProjectiveToG1Jac(res[0])
+			fmt.Println("[ICICLE-DBG] commitToLRO: L MSM done")
+			chL <- nil
+		})
+
+		icicle_runtime.RunOnDevice(s.device, func(args ...any) {
+			fmt.Println("[ICICLE-DBG] commitToLRO: R MSM starting...")
+			cfg := icicle_msm.GetDefaultMSMConfig()
+			cfg.AreBasesMontgomeryForm = true
+			cfg.AreScalarsMontgomeryForm = true
+			stream, _ := icicle_runtime.CreateStream()
+			cfg.StreamHandle = stream
+			cfg.IsAsync = true
+
+			scalarsHost := icicle_core.HostSliceFromElements(coeffsR[nbPublic:offset])
+			basesHost := icicle_core.HostSliceFromElements(s.pk.KzgLagrange.G1[nbPublic:offset])
+			res := make(icicle_core.HostSlice[icicle_bls12381.Projective], 1)
+			err := icicle_msm.Msm(scalarsHost, basesHost, &cfg, res)
+			icicle_runtime.SynchronizeStream(stream)
+			icicle_runtime.DestroyStream(stream)
+			if err != icicle_runtime.Success {
+				chR <- fmt.Errorf("R MSM: %s", err.AsString())
+				return
+			}
+			lroResults[1] = g1ProjectiveToG1Jac(res[0])
+			fmt.Println("[ICICLE-DBG] commitToLRO: R MSM done")
+			chR <- nil
+		})
+
+		icicle_runtime.RunOnDevice(s.device, func(args ...any) {
+			fmt.Println("[ICICLE-DBG] commitToLRO: O MSM starting...")
+			cfg := icicle_msm.GetDefaultMSMConfig()
+			cfg.AreBasesMontgomeryForm = true
+			cfg.AreScalarsMontgomeryForm = true
+			stream, _ := icicle_runtime.CreateStream()
+			cfg.StreamHandle = stream
+			cfg.IsAsync = true
+
+			scalarsHost := icicle_core.HostSliceFromElements(coeffsO[nbPublic:offset])
+			basesHost := icicle_core.HostSliceFromElements(s.pk.KzgLagrange.G1[nbPublic:offset])
+			res := make(icicle_core.HostSlice[icicle_bls12381.Projective], 1)
+			err := icicle_msm.Msm(scalarsHost, basesHost, &cfg, res)
+			icicle_runtime.SynchronizeStream(stream)
+			icicle_runtime.DestroyStream(stream)
+			if err != icicle_runtime.Success {
+				chO <- fmt.Errorf("O MSM: %s", err.AsString())
+				return
+			}
+			lroResults[2] = g1ProjectiveToG1Jac(res[0])
+			fmt.Println("[ICICLE-DBG] commitToLRO: O MSM done")
+			chO <- nil
+		})
+
+		// Wait for all 3
+		if e := <-chL; e != nil { lroErr = e; return }
+		if e := <-chR; e != nil { lroErr = e; return }
+		if e := <-chO; e != nil { lroErr = e; return }
+	})
+	<-parentDone
+
+	if lroErr != nil {
+		return lroErr
+	}
+
+	// Restore coefficients
 	for i := 0; i < offset; i++ {
-		lCoeffs[i].Add(&lCoeffs[i], &s0)
+		coeffsL[i].Add(&coeffsL[i], &s0)
 	}
-	lCommit.Add(&lCommit, &correctionPoint)
-	cb := commitBlindingFactor(n, s.bp[id_Bl], s.pk.Kzg)
-	s.proof.LRO[0].Add(&lCommit, &cb)
-
-	// --- R and O commitments via batched MSM (shared bases) ---
-	fmt.Println("[ICICLE-DBG] commitToLRO: batched MSM for R,O...")
-	rCoeffs := s.x[id_R].Coefficients()
-	oCoeffs := s.x[id_O].Coefficients()
 	for i := nbPublic; i < offset; i++ {
-		rCoeffs[i].Sub(&rCoeffs[i], &s0)
-		oCoeffs[i].Sub(&oCoeffs[i], &s0)
+		coeffsR[i].Add(&coeffsR[i], &s0)
+		coeffsO[i].Add(&coeffsO[i], &s0)
 	}
 
-	batchResults, err := batchedMsmG1SharedBases(
-		[][]fr.Element{rCoeffs[nbPublic:offset], oCoeffs[nbPublic:offset]},
-		s.pk.KzgLagrange.G1[nbPublic:offset],
-		s.device,
-	)
-	if err != nil {
-		return err
+	// Apply correction and blinding
+	for idx, bpIdx := range []int{id_Bl, id_Br, id_Bo} {
+		var commitAffine curve.G1Affine
+		commitAffine.FromJacobian(&lroResults[idx])
+		commitAffine.Add(&commitAffine, &correctionPoint)
+		cb := commitBlindingFactor(n, s.bp[bpIdx], s.pk.Kzg)
+		s.proof.LRO[idx].Add(&commitAffine, &cb)
 	}
-
-	for i := nbPublic; i < offset; i++ {
-		rCoeffs[i].Add(&rCoeffs[i], &s0)
-		oCoeffs[i].Add(&oCoeffs[i], &s0)
-	}
-
-	var rCommit, oCommit curve.G1Affine
-	rCommit.FromJacobian(&batchResults[0])
-	oCommit.FromJacobian(&batchResults[1])
-
-	rCommit.Add(&rCommit, &correctionPoint)
-	cb = commitBlindingFactor(n, s.bp[id_Br], s.pk.Kzg)
-	s.proof.LRO[1].Add(&rCommit, &cb)
-
-	oCommit.Add(&oCommit, &correctionPoint)
-	cb = commitBlindingFactor(n, s.bp[id_Bo], s.pk.Kzg)
-	s.proof.LRO[2].Add(&oCommit, &cb)
 
 	fmt.Println("[ICICLE-DBG] commitToLRO: done")
 	return nil
@@ -800,41 +873,66 @@ func (s *instance) computeQuotient() (err error) {
 // -------------------------------------------------------------------------
 
 func (s *instance) commitToQuotient(h1, h2, h3 []fr.Element) error {
-	// Batched MSM for H[0], H[1], H[2] — all share Kzg.G1 bases.
-	// Pad shorter slices to max length for batched MSM requirement.
-	fmt.Println("[ICICLE-DBG] commitToQuotient: batched MSM for H[0],H[1],H[2]...")
+	// Parallel GPU MSMs using nested RunOnDevice pattern (same as Groth16 computeH).
+	fmt.Println("[ICICLE-DBG] commitToQuotient: parallel nested RunOnDevice MSMs for H[0],H[1],H[2]...")
 
-	maxLen := len(h1)
-	if len(h2) > maxLen {
-		maxLen = len(h2)
-	}
-	if len(h3) > maxLen {
-		maxLen = len(h3)
-	}
+	hSlices := [][]fr.Element{h1, h2, h3}
+	var hResults [3]curve.G1Jac
+	var hErr error
 
-	// Pad to same length (batched MSM requires equal-length scalars)
-	padded := make([][]fr.Element, 3)
-	for i, h := range [][]fr.Element{h1, h2, h3} {
-		if len(h) == maxLen {
-			padded[i] = h
-		} else {
-			padded[i] = make([]fr.Element, maxLen)
-			copy(padded[i], h)
-			// remaining elements are zero-initialized
+	parentDone := make(chan struct{})
+	icicle_runtime.RunOnDevice(s.device, func(args ...any) {
+		defer close(parentDone)
+
+		channels := [3]chan error{
+			make(chan error, 1),
+			make(chan error, 1),
+			make(chan error, 1),
 		}
+
+		for idx := 0; idx < 3; idx++ {
+			idx := idx // capture
+			icicle_runtime.RunOnDevice(s.device, func(args ...any) {
+				fmt.Printf("[ICICLE-DBG] commitToQuotient: H[%d] MSM starting (n=%d)...\n", idx, len(hSlices[idx]))
+				cfg := icicle_msm.GetDefaultMSMConfig()
+				cfg.AreBasesMontgomeryForm = true
+				cfg.AreScalarsMontgomeryForm = true
+				stream, _ := icicle_runtime.CreateStream()
+				cfg.StreamHandle = stream
+				cfg.IsAsync = true
+
+				scalarsHost := icicle_core.HostSliceFromElements(hSlices[idx])
+				basesHost := icicle_core.HostSliceFromElements(s.pk.Kzg.G1[:len(hSlices[idx])])
+				res := make(icicle_core.HostSlice[icicle_bls12381.Projective], 1)
+				err := icicle_msm.Msm(scalarsHost, basesHost, &cfg, res)
+				icicle_runtime.SynchronizeStream(stream)
+				icicle_runtime.DestroyStream(stream)
+				if err != icicle_runtime.Success {
+					channels[idx] <- fmt.Errorf("H[%d] MSM: %s", idx, err.AsString())
+					return
+				}
+				hResults[idx] = g1ProjectiveToG1Jac(res[0])
+				fmt.Printf("[ICICLE-DBG] commitToQuotient: H[%d] MSM done\n", idx)
+				channels[idx] <- nil
+			})
+		}
+
+		for i := 0; i < 3; i++ {
+			if e := <-channels[i]; e != nil { hErr = e; return }
+		}
+	})
+	<-parentDone
+
+	if hErr != nil {
+		return hErr
 	}
 
-	results, err := batchedMsmG1SharedBases(padded, s.pk.Kzg.G1, s.device)
-	if err != nil {
-		return err
-	}
-
-	for i := 0; i < 3; i++ {
-		s.proof.H[i].FromJacobian(&results[i])
+	for idx := 0; idx < 3; idx++ {
+		s.proof.H[idx].FromJacobian(&hResults[idx])
 	}
 
 	fmt.Println("[ICICLE-DBG] commitToQuotient: done")
-	return err
+	return nil
 }
 
 // -------------------------------------------------------------------------
@@ -1735,6 +1833,80 @@ func loadG1(hostSlice icicle_core.HostSlice[curve.G1Affine]) (icicle_core.Device
 		return icicle_core.DeviceSlice{}, fmt.Errorf("convert from Montgomery: %s", err.AsString())
 	}
 	return deviceSlice, nil
+}
+
+// streamMsmG1 performs a GPU MSM on its own RunOnDevice goroutine with its own async stream.
+// Safe to call concurrently from multiple goroutines — each gets an independent CUDA stream.
+// Follows the same pattern as gnark's Groth16 icicle prover (lines 1412-1440 of bn254/icicle.go).
+func streamMsmG1(scalars []fr.Element, bases []curve.G1Affine, device *icicle_runtime.Device) (curve.G1Jac, error) {
+	if len(scalars) == 0 {
+		return curve.G1Jac{}, nil
+	}
+
+	fmt.Printf("[ICICLE-DBG] streamMsmG1: n=%d\n", len(scalars))
+	t := time.Now()
+
+	var result curve.G1Jac
+	done := make(chan error, 1)
+
+	icicle_runtime.RunOnDevice(device, func(args ...any) {
+		stream, streamErr := icicle_runtime.CreateStream()
+		if streamErr != icicle_runtime.Success {
+			done <- fmt.Errorf("create stream: %s", streamErr.AsString())
+			return
+		}
+		defer icicle_runtime.DestroyStream(stream)
+
+		cfg := icicle_msm.GetDefaultMSMConfig()
+		cfg.IsAsync = true
+		cfg.StreamHandle = stream
+
+		scalarsHost := icicle_core.HostSliceFromElements(scalars)
+		basesHost := icicle_core.HostSliceFromElements(bases)
+
+		var scalarsDevice icicle_core.DeviceSlice
+		scalarsHost.CopyToDeviceAsync(&scalarsDevice, stream, true)
+
+		var basesDevice icicle_core.DeviceSlice
+		basesHost.CopyToDeviceAsync(&basesDevice, stream, true)
+
+		icicle_bls12381.FromMontgomery(scalarsDevice)
+		icicle_bls12381.AffineFromMontgomery(basesDevice)
+
+		var p icicle_bls12381.Projective
+		var outDevice icicle_core.DeviceSlice
+		outDevice.MallocAsync(p.Size(), 1, stream)
+
+		err := icicle_msm.Msm(scalarsDevice, basesDevice, &cfg, outDevice)
+		if err != icicle_runtime.Success {
+			scalarsDevice.FreeAsync(stream)
+			basesDevice.FreeAsync(stream)
+			outDevice.FreeAsync(stream)
+			done <- fmt.Errorf("icicle MSM: %s", err.AsString())
+			return
+		}
+
+		outHost := make(icicle_core.HostSlice[icicle_bls12381.Projective], 1)
+		outHost.CopyFromDeviceAsync(&outDevice, stream)
+
+		icicle_runtime.SynchronizeStream(stream)
+
+		scalarsDevice.Free()
+		basesDevice.Free()
+		outDevice.Free()
+
+		result = g1ProjectiveToG1Jac(outHost[0])
+		done <- nil
+	})
+
+	if err := <-done; err != nil {
+		return curve.G1Jac{}, err
+	}
+	fmt.Printf("[ICICLE-DBG] streamMsmG1: completed (n=%d) in %v\n", len(scalars), time.Since(t))
+	runtime.KeepAlive(scalars)
+	runtime.KeepAlive(bases)
+
+	return result, nil
 }
 
 // msmG1 performs a GPU-accelerated MSM on G1 points (single MSM, synchronous).
